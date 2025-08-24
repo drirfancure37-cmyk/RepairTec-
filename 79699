@@ -1,0 +1,139 @@
+const functions = require("firebase-functions");
+const admin = require("firebase-admin");
+const Iyzipay = require("iyzipay");
+const cors = require("cors")({ origin: true });
+
+admin.initializeApp();
+
+// Env vars
+const IYZI_API_KEY = process.env.IYZI_API_KEY || functions.config().iyzi.key;
+const IYZI_SECRET_KEY = process.env.IYZI_SECRET_KEY || functions.config().iyzi.secret;
+const IYZI_BASE_URL = process.env.IYZI_BASE_URL || functions.config().iyzi.baseurl; // sandbox/live
+
+const iyzipay = new Iyzipay({
+  apiKey: IYZI_API_KEY,
+  secretKey: IYZI_SECRET_KEY,
+  uri: IYZI_BASE_URL
+});
+
+/**
+ * Create a hosted checkout (iyzico CheckoutFormInitialize)
+ * Request body: { amount: number, currency?: "TRY", basketId?: string, productName: string, user: {id,email,name,surname,phone}, address: {city,country,address}}
+ * Returns: { paymentPageUrl, token }
+ */
+exports.createIyzicoCheckout = functions.https.onRequest((req, res) => {
+  cors(req, res, async () => {
+    if (req.method !== "POST") return res.status(405).send("Method Not Allowed");
+    try {
+      const {
+        amount,
+        currency = "TRY",
+        basketId = "B" + Date.now(),
+        productName = "Order",
+        user = {},
+        address = {}
+      } = req.body || {};
+
+      const price = Number(amount).toFixed(2);
+
+      const request = {
+        locale: "tr",
+        conversationId: "" + Date.now(),
+        price: price,
+        paidPrice: price,
+        currency: currency,
+        basketId: basketId,
+        paymentGroup: "PRODUCT",
+        // یہ URL وہ جگہ ہے جہاں iyzico ادائیگی مکمل ہونے پر POST کرے گا
+        callbackUrl: "https://us-central1-" + process.env.GCLOUD_PROJECT + ".cloudfunctions.net/iyzicoCallback",
+        buyer: {
+          id: user.id || "U" + Date.now(),
+          name: user.name || "Musteri",
+          surname: user.surname || "Soyad",
+          gsmNumber: user.phone || "+90 555 555 55 55",
+          email: user.email || "test@example.com",
+          identityNumber: "11111111111",
+          lastLoginDate: new Date().toISOString(),
+          registrationDate: new Date().toISOString(),
+          registrationAddress: address.address || "Address",
+          ip: req.headers["fastly-client-ip"] || req.headers["x-forwarded-for"] || req.ip,
+          city: address.city || "Istanbul",
+          country: address.country || "Turkey",
+          zipCode: "34000"
+        },
+        shippingAddress: {
+          contactName: (user.name || "Musteri") + " " + (user.surname || "Soyad"),
+          city: address.city || "Istanbul",
+          country: address.country || "Turkey",
+          address: address.address || "Address",
+          zipCode: "34000"
+        },
+        billingAddress: {
+          contactName: (user.name || "Musteri") + " " + (user.surname || "Soyad"),
+          city: address.city || "Istanbul",
+          country: address.country || "Turkey",
+          address: address.address || "Address",
+          zipCode: "34000"
+        },
+        basketItems: [
+          {
+            id: "P1",
+            name: productName,
+            category1: "General",
+            itemType: Iyzipay.BASKET_ITEM_TYPE.PHYSICAL,
+            price: price
+          }
+        ]
+      };
+
+      iyzipay.checkoutFormInitialize.create(request, function (err, result) {
+        if (err) {
+          console.error(err);
+          return res.status(500).json({ error: "iyzico init error", details: err });
+        }
+        // result.paymentPageUrl یا result.checkoutFormContent (HTML)
+        return res.status(200).json({
+          token: result.token,
+          paymentPageUrl: result.paymentPageUrl || null,
+          checkoutFormContent: result.checkoutFormContent || null
+        });
+      });
+    } catch (e) {
+      console.error(e);
+      res.status(500).json({ error: "server error" });
+    }
+  });
+});
+
+/**
+ * iyzico callback — ادائیگی مکمل/ناکام ہونے پر iyzico یہاں POST کرے گا
+ */
+exports.iyzicoCallback = functions.https.onRequest((req, res) => {
+  // iyzico token بھیجے گا — ہم status چیک کر کے آرڈر اپڈیٹ کریں گے
+  const { token } = req.body || {};
+  if (!token) return res.status(400).send("Missing token");
+
+  iyzipay.checkoutForm.retrieve({ locale: "tr", token }, async function (err, result) {
+    if (err) {
+      console.error(err);
+      return res.status(500).send("retrieve error");
+    }
+    // result.paymentStatus === "SUCCESS" | "FAILURE"
+    try {
+      await admin.firestore().collection("orders").doc(token).set({
+        token,
+        status: result.paymentStatus,
+        price: result.price,
+        paidPrice: result.paidPrice,
+        currency: result.currency,
+        conversationId: result.conversationId,
+        raw: result,
+        createdAt: admin.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+    } catch (e) {
+      console.error(e);
+    }
+    // iyzico expects HTTP 200 with "success"
+    return res.status(200).send("success");
+  });
+});
